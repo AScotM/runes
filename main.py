@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 
 import argparse
+import os
+import select
+import termios
+import tty
+from collections import Counter
 import math
 import random
 import shutil
@@ -92,10 +97,15 @@ class RuneField:
         self.grid: List[List[Cell]] = [[Cell() for _ in range(width)] for _ in range(height)]
         self.frame = 0
         self.cycle = 0
+        self.neighbor_cache = [[self.neighbors(x, y) for x in range(width)] for y in range(height)]
+        self.palette = "obsidian"
+        self.color = False
+        self.cycle_length = 500
         self.seed_field()
         self.save_initial_state()
 
     def save_initial_state(self) -> None:
+        self.initial_rng = self.rng.getstate()
         self.initial_energy = [[cell.energy for cell in row] for row in self.grid]
         self.initial_memory = [[cell.memory for cell in row] for row in self.grid]
         self.initial_flow_x = [[cell.flow_x for cell in row] for row in self.grid]
@@ -114,6 +124,7 @@ class RuneField:
                 self.grid[y][x].phase = self.initial_phase[y][x]
                 self.grid[y][x].rune = self.initial_rune[y][x]
                 self.grid[y][x].age = self.initial_age[y][x]
+        self.rng.setstate(self.initial_rng)
         self.frame = 0
         self.cycle += 1
 
@@ -124,7 +135,7 @@ class RuneField:
             (x, self.height - 1 - y),
             (self.width - 1 - x, self.height - 1 - y),
         }
-        return list(pts)
+        return sorted(pts)
 
     def seed_field(self) -> None:
         cx = (self.width - 1) / 2.0
@@ -172,7 +183,7 @@ class RuneField:
 
     def dominant_rune(self, x: int, y: int) -> str:
         scores: Dict[str, float] = {}
-        for nx, ny in self.neighbors(x, y):
+        for nx, ny in self.neighbor_cache[y][x]:
             rune = self.grid[ny][nx].rune
             if rune == " ":
                 continue
@@ -194,7 +205,7 @@ class RuneField:
         mirror = self.grid[my][mx]
         energy = energy * (1.0 - self.symmetry * 0.18) + mirror.energy * (self.symmetry * 0.18)
         memory = memory * (1.0 - self.symmetry * 0.22) + mirror.memory * (self.symmetry * 0.22)
-        phase = phase * (1.0 - self.symmetry * 0.12) + mirror.phase * (self.symmetry * 0.12)
+        phase = (phase + ((mirror.phase - phase + math.pi) % math.tau - math.pi) * self.symmetry * 0.12) % math.tau
         return energy, memory, phase
 
     def step(self) -> None:
@@ -204,14 +215,17 @@ class RuneField:
         for y in range(self.height):
             for x in range(self.width):
                 cell = self.grid[y][x]
-                nbs = self.neighbors(x, y)
+                nbs = self.neighbor_cache[y][x]
 
                 if nbs:
                     avg_energy = sum(self.grid[ny][nx].energy for nx, ny in nbs) / len(nbs)
                     avg_memory = sum(self.grid[ny][nx].memory for nx, ny in nbs) / len(nbs)
                     avg_flow_x = sum(self.grid[ny][nx].flow_x for nx, ny in nbs) / len(nbs)
                     avg_flow_y = sum(self.grid[ny][nx].flow_y for nx, ny in nbs) / len(nbs)
-                    avg_phase = sum(self.grid[ny][nx].phase for nx, ny in nbs) / len(nbs)
+                    avg_phase = math.atan2(
+                        sum(math.sin(self.grid[ny][nx].phase) for nx, ny in nbs),
+                        sum(math.cos(self.grid[ny][nx].phase) for nx, ny in nbs),
+                    )
                 else:
                     avg_energy = cell.energy
                     avg_memory = cell.memory
@@ -235,25 +249,38 @@ class RuneField:
                 flow_x = cell.flow_x * 0.78 + avg_flow_x * 0.18 + curl_x + turbulence_x
                 flow_y = cell.flow_y * 0.78 + avg_flow_y * 0.18 + curl_y + turbulence_y
 
-                energy = (
-                    cell.energy * (1.0 - self.cooling)
-                    + avg_energy * self.diffusion
-                    + pulse * 0.010
-                    + max(0.0, 0.14 - radial_norm * 0.06)
-                )
-                memory = (
-                    cell.memory * (1.0 - self.memory_decay)
-                    + avg_memory * 0.16
-                    + max(0.0, energy - 0.22) * 0.028
-                )
-                phase = (cell.phase * 0.86 + avg_phase * 0.14 + memory * 0.05 + energy * 0.04) % math.tau
+                # Semi-Lagrangian transport: sample the upstream field.
+                upstream_x = max(0, min(self.width - 1, x - flow_x * 2))
+                upstream_y = max(0, min(self.height - 1, y - flow_y * 2))
+                x0, y0 = int(upstream_x), int(upstream_y)
+                x1, y1 = min(x0 + 1, self.width - 1), min(y0 + 1, self.height - 1)
+                fx, fy = upstream_x - x0, upstream_y - y0
+                def transport(attribute):
+                    return sum(getattr(self.grid[yy][xx], attribute) * weight
+                               for xx, yy, weight in (
+                                   (x0, y0, (1-fx)*(1-fy)), (x1, y0, fx*(1-fy)),
+                                   (x0, y1, (1-fx)*fy), (x1, y1, fx*fy)))
 
+                # Bounded excitation, local inhibition and dissipative diffusion.
+                wave = 0.5 + 0.5 * math.sin(radial * 0.48 - self.frame * 0.09 + 2 * math.cos(angle * 4))
+                source = 0.065 * wave * math.exp(-radial_norm * 0.65)
+                excitation = 0.18 * cell.energy * (1 - min(1.0, cell.energy))
+                energy = (cell.energy * (1 - self.cooling)
+                          + self.diffusion * (avg_energy - cell.energy)
+                          + 0.18 * (transport("energy") - cell.energy)
+                          + excitation - 0.18 * cell.memory * cell.energy + source)
+                memory = (cell.memory * (1 - self.memory_decay)
+                          + 0.12 * (avg_memory - cell.memory)
+                          + 0.10 * (transport("memory") - cell.memory)
+                          + 0.035 * energy - 0.045 * cell.memory)
+                delta = (avg_phase - cell.phase + math.pi) % math.tau - math.pi
+                phase = (cell.phase + 0.14 * delta + 0.05 * memory + 0.04 * energy) % math.tau
                 if cell.rune != " ":
                     effects = RUNE_EFFECTS[cell.rune]
-                    energy *= effects["heat"] * 0.992
-                    memory *= effects["memory"] * 0.994
-                    flow_x *= effects["flow"] * 0.988
-                    flow_y *= effects["flow"] * 0.988
+                    energy *= 1 + (effects["heat"] - 1) * 0.12
+                    memory *= 1 + (effects["memory"] - 1) * 0.025
+                    flow_x *= 0.8 + effects["flow"] * 0.2
+                    flow_y *= 0.8 + effects["flow"] * 0.2
                     phase = (phase + effects["phase"] * 0.014) % math.tau
 
                 energy, memory, phase = self.symmetry_blend(x, y, energy, memory, phase)
@@ -290,7 +317,7 @@ class RuneField:
         self.frame += 1
 
         if self.repeat and (self.repeat_cycles == 0 or self.cycle < self.repeat_cycles - 1):
-            if self.frame >= 500:
+            if self.frame >= self.cycle_length:
                 self.reset_to_initial()
 
     def inject_spores(self) -> None:
@@ -299,7 +326,7 @@ class RuneField:
         cy = (self.height - 1) / 2.0
 
         for _ in range(count):
-            if self.rng.random() > 0.06:
+            if self.rng.random() > 0.20:
                 continue
 
             angle = self.rng.uniform(0.0, math.tau)
@@ -317,44 +344,45 @@ class RuneField:
 
             for px, py in points:
                 cell = self.grid[py][px]
-                if cell.energy < 0.20:
-                    cell.energy += self.rng.uniform(0.06, 0.16) * effects["heat"]
-                    cell.memory += self.rng.uniform(0.08, 0.18) * effects["memory"]
+                if cell.energy < 0.45:
+                    cell.energy = min(1.6, cell.energy + self.rng.uniform(0.12, 0.32) * effects["heat"])
+                    cell.memory = min(1.8, cell.memory + self.rng.uniform(0.08, 0.18) * effects["memory"])
                     cell.phase = (cell.phase + effects["phase"] * 0.4) % math.tau
                     if cell.energy + cell.memory > self.birth_threshold * 0.82:
                         cell.rune = rune
 
-    def ornament_char(self, cell: Cell) -> str:
+    def ornament_char(self, cell: Cell, rng: random.Random) -> str:
         residue = cell.energy * 0.40 + cell.memory * 0.72
         if residue < 0.10:
             return " "
         if residue < 0.20:
-            return self.rng.choice([" ", " ", "·"])
+            return rng.choice([" ", " ", "·"])
         if residue < 0.30:
-            return self.rng.choice(["·", "˙", "◦"])
+            return rng.choice(["·", "˙", "◦"])
         if residue < 0.42:
-            return self.rng.choice(["•", "⋄", "·"])
-        return self.rng.choice(ORNAMENTS)
+            return rng.choice(["•", "⋄", "·"])
+        return rng.choice(ORNAMENTS)
 
     def render(self) -> str:
-        lines: List[str] = []
+        rng = random.Random(self.seed ^ (self.frame * 0x9E3779B9))
+        lines = []
+        colors = PALETTES[self.palette]
         for row in self.grid:
-            chars: List[str] = []
+            chars = []
+            previous = None
             for cell in row:
-                if cell.rune != " ":
-                    intensity = cell.energy * 0.65 + cell.memory * 0.85
-                    if intensity > 0.90:
-                        chars.append(cell.rune)
-                    elif intensity > 0.72:
-                        chars.append(self.weighted_rune_shift(cell.rune, cell.energy, cell.memory, cell.phase))
-                    else:
-                        if self.rng.random() < self.ornament_bias:
-                            chars.append(self.ornament_char(cell))
-                        else:
-                            chars.append(cell.rune)
+                intensity = cell.energy * 0.65 + cell.memory * 0.85
+                if cell.rune != " " and (intensity > 0.60 or rng.random() > self.ornament_bias):
+                    glyph = cell.rune
                 else:
-                    chars.append(self.ornament_char(cell))
-            lines.append("".join(chars))
+                    glyph = self.ornament_char(cell, rng)
+                level = min(4, int(intensity * 5))
+                if self.color and level != previous:
+                    r, g, b = colors[level]
+                    chars.append(f"\x1b[38;2;{r};{g};{b}m")
+                    previous = level
+                chars.append(glyph)
+            lines.append("".join(chars) + ("\x1b[0m" if self.color else ""))
         return "\n".join(lines)
 
     def stats(self) -> str:
@@ -374,22 +402,34 @@ class RuneField:
         mean_energy = sum(energies) / len(energies) if energies else 0.0
         mean_memory = sum(memories) / len(memories) if memories else 0.0
 
+        counts = Counter(cell.rune for row in self.grid for cell in row if cell.rune != " ")
+        entropy = -sum((n / rune_count) * math.log(n / rune_count) for n in counts.values()) / math.log(len(RUNES)) if rune_count else 0.0
+        coherence = abs(sum(complex(math.cos(c.phase), math.sin(c.phase)) for row in self.grid for c in row)) / (self.width * self.height)
         cycle_info = f"cycle={self.cycle+1} " if self.repeat else ""
         return (
             f"{cycle_info}frame={self.frame} "
             f"runes={rune_count} "
             f"unique={len(unique)} "
             f"energy={mean_energy:.3f} "
-            f"memory={mean_memory:.3f}"
+            f"memory={mean_memory:.3f} entropy={entropy:.3f} coherence={coherence:.3f}"
         )
+
+
+PALETTES = {
+    "obsidian": [(57,48,68),(95,75,120),(145,115,180),(190,165,220),(237,224,255)],
+    "frost": [(35,60,85),(65,105,145),(100,150,190),(165,205,235),(228,244,255)],
+    "ember": [(70,32,25),(120,55,35),(180,93,54),(233,163,101),(255,225,163)],
+    "druid": [(30,60,42),(55,95,65),(81,131,91),(153,189,130),(216,239,181)],
+    "lunar": [(56,59,73),(85,90,105),(116,121,135),(181,186,199),(232,234,240)],
+}
 
 
 def detect_size(width: int, height: int) -> Tuple[int, int]:
     if width > 0 and height > 0:
         return width, height
     size = shutil.get_terminal_size((100, 32))
-    final_width = width if width > 0 else max(20, size.columns)
-    final_height = height if height > 0 else max(10, size.lines - 2)
+    final_width = width if width > 0 else max(1, size.columns - 1)
+    final_height = height if height > 0 else max(1, size.lines - 3)
     return final_width, final_height
 
 
@@ -404,15 +444,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cooling", type=float, default=0.075)
     parser.add_argument("--diffusion", type=float, default=0.10)
     parser.add_argument("--turbulence", type=float, default=0.07)
-    parser.add_argument("--birth-threshold", type=float, default=0.78)
+    parser.add_argument("--birth-threshold", type=float, default=0.56)
     parser.add_argument("--memory-decay", type=float, default=0.018)
-    parser.add_argument("--rune-decay", type=float, default=0.84)
+    parser.add_argument("--rune-decay", type=float, default=0.94)
     parser.add_argument("--symmetry", type=float, default=0.90)
     parser.add_argument("--ornament-bias", type=float, default=0.55)
     parser.add_argument("--stats", action="store_true")
     parser.add_argument("--repeat", action="store_true", help="Repeat the entire sequence in a loop")
     parser.add_argument("--repeat-cycles", type=int, default=0, help="Number of cycles to repeat (0 = infinite)")
-    return parser.parse_args()
+    parser.add_argument("--palette", choices=PALETTES, default="obsidian")
+    parser.add_argument("--no-color", action="store_true")
+    parser.add_argument("--cycle-length", type=int, default=500)
+    args = parser.parse_args()
+    for name in ("cooling", "diffusion", "turbulence", "memory_decay", "rune_decay", "symmetry", "ornament_bias"):
+        if not 0 <= getattr(args, name) <= 1:
+            parser.error(f"--{name.replace('_', '-')} must be between 0 and 1")
+    if not math.isfinite(args.delay) or args.delay < 0 or not 0 < args.birth_threshold <= 3:
+        parser.error("invalid delay or birth threshold")
+    if min(args.width, args.height, args.frames, args.seed_count, args.repeat_cycles) < 0 or args.cycle_length < 1:
+        parser.error("dimensions and counts must be nonnegative; cycle length must be positive")
+    return args
 
 
 def clear_and_home() -> None:
@@ -423,6 +474,8 @@ def clear_and_home() -> None:
 def main() -> int:
     args = parse_args()
     width, height = detect_size(args.width, args.height)
+    if width * height > 100000:
+        raise SystemExit("Grid exceeds 100000 cells")
 
     field = RuneField(
         width=width,
@@ -441,29 +494,56 @@ def main() -> int:
         repeat_cycles=args.repeat_cycles,
     )
 
-    frame_limit = args.frames if args.frames > 0 else None
+    field.palette = args.palette
+    field.color = sys.stdout.isatty() and not args.no_color and "NO_COLOR" not in os.environ
+    field.cycle_length = args.cycle_length
+    frame_limit = args.frames or None
+    if args.repeat and args.repeat_cycles:
+        limit = args.repeat_cycles * args.cycle_length
+        frame_limit = min(frame_limit, limit) if frame_limit else limit
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    old_terminal = termios.tcgetattr(sys.stdin) if interactive else None
     frame = 0
-
+    paused = False
     try:
-        while True:
-            clear_and_home()
-            sys.stdout.write(field.render())
-            sys.stdout.write("\n")
-            if args.stats:
-                sys.stdout.write(field.stats())
-                sys.stdout.write("\n")
-            sys.stdout.flush()
-
-            field.step()
-            frame += 1
-
-            if frame_limit is not None and frame >= frame_limit:
-                break
-
-            time.sleep(args.delay)
+        if interactive:
+            tty.setcbreak(sys.stdin.fileno())
+            sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J")
+        while frame_limit is None or frame < frame_limit:
+            start = time.monotonic()
+            if not paused:
+                output = field.render()
+                if args.stats:
+                    output += "\n" + field.stats()
+                if interactive:
+                    output = "\x1b[H" + output + "\x1b[J"
+                sys.stdout.write(output + ("" if interactive else "\n"))
+                sys.stdout.flush()
+                field.step()
+                frame += 1
+            remaining = max(0, args.delay - (time.monotonic() - start))
+            if interactive:
+                if select.select([sys.stdin], [], [], max(0.03, remaining))[0]:
+                    key = sys.stdin.read(1).lower()
+                    if key in ("q", "\x1b"):
+                        break
+                    if key == " ":
+                        paused = not paused
+                    if key == "p":
+                        names = list(PALETTES)
+                        field.palette = names[(names.index(field.palette) + 1) % len(names)]
+                    if key == "r":
+                        field.reset_to_initial()
+                        field.cycle = 0
+            else:
+                time.sleep(remaining)
     except KeyboardInterrupt:
-        return 0
-
+        pass
+    finally:
+        if interactive:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_terminal)
+            sys.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
     return 0
 
 
